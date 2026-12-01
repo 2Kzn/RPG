@@ -4,6 +4,7 @@
 A MALDIÇÃO DA ESTRADA CINZENTA - RPG em janela (Tkinter) - COM NARRADOR DE VOZ
 
 Como jogar:
+  - Tela cheia: o jogo abre em tela cheia. F11 alterna tela cheia/janela; Esc sai da tela cheia.
   - Narrador: a voz lê a história. Tecla N (ou clique em 'Narrador') liga/desliga.
   - Menu: setas ← → (ou clique) para escolher o herói; Enter / "Pressione start" para começar.
   - Jogo: clique nos botões ou use as teclas 1, 2, 3, 4. Enter/Espaço/clique pulam a digitação do texto.
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 import tkinter as tk
 import random
 
@@ -309,6 +311,91 @@ SHOP = {
 
 
 # ----------------------------------------------------------------------------
+class ScaledCanvas(tk.Canvas):
+    # Canvas que desenha numa área lógica de 1000x650 e ajusta tudo (posições, fontes e
+    # espessuras) para PREENCHER a tela inteira, seja qual for o tamanho do monitor.
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        self.fx = self.fy = 1.0
+        self.meta = {}
+        self.bind("<Configure>", self._on_configure)
+
+    @staticmethod
+    def _flat(args):
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            return list(args[0])
+        return list(args)
+
+    @staticmethod
+    def _fnt(font, f):
+        return (font[0], max(1, int(round(font[1] * f)))) + tuple(font[2:])
+
+    def _scaled_create(self, base, args, kw, is_text=False):
+        kw = dict(kw)
+        meta = {}
+        fm = min(self.fx, self.fy)
+        if "width" in kw:
+            meta["w"] = kw["width"]
+            kw["width"] = int(round(kw["width"] * self.fx)) if is_text else max(1, kw["width"] * fm)
+        if "font" in kw:
+            meta["font"] = kw["font"]
+            kw["font"] = self._fnt(kw["font"], fm)
+        coords = [v * self.fx if i % 2 == 0 else v * self.fy
+                  for i, v in enumerate(self._flat(args))]
+        item = base(*coords, **kw)
+        if meta:
+            self.meta[item] = meta
+        return item
+
+    def create_rectangle(self, *a, **k):
+        return self._scaled_create(super().create_rectangle, a, k)
+
+    def create_oval(self, *a, **k):
+        return self._scaled_create(super().create_oval, a, k)
+
+    def create_line(self, *a, **k):
+        return self._scaled_create(super().create_line, a, k)
+
+    def create_polygon(self, *a, **k):
+        return self._scaled_create(super().create_polygon, a, k)
+
+    def create_text(self, *a, **k):
+        return self._scaled_create(super().create_text, a, k, True)
+
+    def delete(self, *tags):
+        if "all" in tags:
+            self.meta.clear()
+        super().delete(*tags)
+
+    def logical(self, x, y):
+        return x / self.fx, y / self.fy
+
+    def _on_configure(self, ev):
+        if ev.width < 50 or ev.height < 50:
+            return
+        nfx, nfy = ev.width / W, ev.height / H
+        if abs(nfx - self.fx) < 1e-6 and abs(nfy - self.fy) < 1e-6:
+            return
+        nfm = min(nfx, nfy)
+        for item in self.find_all():
+            c = self.coords(item)
+            if not c:
+                continue
+            new = [v / self.fx * nfx if i % 2 == 0 else v / self.fy * nfy
+                   for i, v in enumerate(c)]
+            self.coords(item, *new)
+            m = self.meta.get(item)
+            if m:
+                cfg = {}
+                if "font" in m:
+                    cfg["font"] = self._fnt(m["font"], nfm)
+                if "w" in m:
+                    cfg["width"] = int(round(m["w"] * nfx)) if self.type(item) == "text" else max(1, m["w"] * nfm)
+                if cfg:
+                    self.itemconfig(item, **cfg)
+        self.fx, self.fy = nfx, nfy
+
+
 class Narrator:
     # Narrador por voz: usa o sintetizador do próprio sistema, sem instalar bibliotecas.
     #   Windows: PowerShell + System.Speech | macOS: comando "say" | Linux: espeak-ng / espeak / spd-say
@@ -382,9 +469,13 @@ class Game:
     def __init__(self, root):
         self.root = root
         root.title("A Maldição da Estrada Cinzenta - RPG")
-        root.resizable(False, False)
-        self.cv = tk.Canvas(root, width=W, height=H, bg="#141414", highlightthickness=0)
-        self.cv.pack()
+        root.resizable(True, True)
+        self.cv = ScaledCanvas(root, width=W, height=H, bg="#141414", highlightthickness=0)
+        self.cv.pack(fill="both", expand=True)
+        self.fullscreen = True
+        root.attributes("-fullscreen", True)
+        root.bind("<F11>", self.toggle_fs)
+        root.bind("<Escape>", self.exit_fs)
         self.jobs = []
         self.buttons = []
         self.typing = False
@@ -466,8 +557,20 @@ class Game:
         self.narr.stop()
         self.root.destroy()
 
+    def toggle_fs(self, e=None):
+        self.fullscreen = not self.fullscreen
+        self.root.attributes("-fullscreen", self.fullscreen)
+        if not self.fullscreen:
+            self.root.geometry(f"{W}x{H}")
+
+    def exit_fs(self, e=None):
+        if self.fullscreen:
+            self.toggle_fs()
+
     # ---------- entrada ----------
     def click(self, e):
+        lx, ly = self.cv.logical(e.x, e.y)
+        e = types.SimpleNamespace(x=lx, y=ly)
         if self.state != "menu" and 850 <= e.x <= 990 and 6 <= e.y <= 30:
             self.toggle_narr()
             return
@@ -483,7 +586,7 @@ class Game:
                     self.draw_menu()
                     self.speak(n)
                     return
-            if e.y > 815 * S:
+            if 815 * S < e.y < H:
                 self.start_game()
             return
         if self.typing:
@@ -570,7 +673,7 @@ class Game:
             nota = "narrador de voz indisponível neste sistema (modo texto)"
         else:
             nota = "N = narrador " + ("ligado" if self.narr_on else "desligado")
-        cv.create_text(W / 2, H - 8, text="← → escolher  |  Enter ou clique de novo para começar  |  " + nota,
+        cv.create_text(W / 2, H - 8, text="← → escolher  |  Enter ou clique de novo para começar  |  F11 = tela cheia  |  " + nota,
                        fill="#6a6690", font=("Courier New", 9))
 
     # ---------- novo jogo ----------
